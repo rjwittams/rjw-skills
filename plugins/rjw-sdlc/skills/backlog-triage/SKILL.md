@@ -60,10 +60,11 @@ Some outcomes take the issue out of triage instead of labelling it:
 - **mission:** an umbrella tracker with a destination becomes a wayfinder mission (see Scope).
 - **park:** an idea or direction that needs a grill, a brainstorm or a prototype before anyone can judge it. The issue becomes a `Brainstorm` (ideation, out of scope) and loses its `triage:*` label. Record the direction you found in the summary so the grill starts from it.
 
-Three annotations go on any state:
+Four annotations go on any state:
 
 - **`split`:** the issue is startable, but too big for one convoy. The contract step should cut it into child issues.
 - **`needs`:** placement constraints a dispatcher matches against hosts, such as a Windows runner or a GPU. They become `needs:<x>` labels, which dispatchers parse, so they must come from the vocabulary in the repo's triage config (see [SETUP.md](SETUP.md)). A repo without one gets no `needs`.
+- **`features`:** what the work demands, which steers the dispatcher's choice of model. The names and meanings are the fleet's, never this skill's: save `flotilla table dispatchweights --wide --format json` as `features.json` and read `spec.features`. Each row has an `applies_when` sentence; list every row whose sentence is true of the issue, or `[]` when none is, which is normal and means ordinary work. Skip a row with no sentence. They become labels of the same name, so anyone can correct them; keep one a person has set unless its sentence is plainly untrue. With no such record, or no fleet to ask, leave `features` out. It never holds up a verdict.
 - **`conditions`:** constraints only a person can honour, such as a quiet merge window, an operator check after a deploy, the owner's machine or a live reproduction. They are free text in the record comment, never labels.
 
 **Never apply `ready`.** `ready` means the body alone is a dispatchable contract, and it is earned by rewriting the body, not by assessment. Triage's `triage:clear` is the queue that feeds the contract step.
@@ -94,7 +95,7 @@ Write the verdict as JSON (schema in [SWEEP.md](SWEEP.md#verdict-schema)), with 
 Verdicts never go straight to the tracker. They become a numbered plan that a human approves.
 
 ```bash
-scripts/backlog-triage.py plan verdicts.json --config docs/agents/triage.toml > plan.json
+scripts/backlog-triage.py plan verdicts.json --config docs/agents/triage.toml --features features.json > plan.json
 scripts/backlog-triage.py review plan.json                 # grouped Markdown for approval
 scripts/backlog-triage.py show plan.json                   # flat numbered list
 scripts/backlog-triage.py apply plan.json                  # prints only
@@ -107,6 +108,7 @@ scripts/backlog-triage.py apply plan.json --yes --only 1,2,5
 - sub-issue links and new issues;
 - the label change, removing any other `triage:*` label;
 - `needs:*` labels set to exactly the verdict's list, when the repo declares a needs vocabulary (without one, `plan` rejects any `needs` and leaves existing `needs:*` labels alone);
+- feature labels set to exactly the verdict's list, among the rows in `--features`; a label the repo lacks is created with the row's sentence as its description. A verdict without `features` leaves them alone, and without `--features` `plan` rejects any;
 - the record comment, written once per issue and updated in place;
 - a type, if the issue has none or becomes a mission;
 - or, for a closure or park, the closure or the Brainstorm type.
@@ -151,5 +153,5 @@ It reports an assessed issue when a recorded blocker has closed, a `blocked` iss
 - **Records are trusted only from the applier.** The helper reads and updates only record comments written by the identity that applies plans (the token's user, or `BACKLOG_TRIAGE_AS` for a GitHub App, e.g. `my-app[bot]`). Anyone can paste the marker; such a comment is ignored.
 - **REST only.** `gh api` with REST endpoints. `gh issue`, `gh pr` and GraphQL draw on one GraphQL budget per token, shared by every agent and session using it, so a sweep would starve the rest; REST has its own, larger budget. Native dependencies are `repos/O/R/issues/N/dependencies/blocked_by`; adding one takes the blocker's numeric database `id`, which the helper looks up.
 - **Writes only through an approved plan.** No labels, comments, edges, types or closures outside `apply`.
-- **Don't create labels ad hoc.** The vocabulary is fixed in [SETUP.md](SETUP.md).
+- **Don't create labels ad hoc.** The vocabulary is fixed in [SETUP.md](SETUP.md), except feature labels, which are the fleet's feature rows.
 - **Body-text dependencies don't count.** "Blocked by #99" in prose is not an edge; the daemon reads native edges only.
