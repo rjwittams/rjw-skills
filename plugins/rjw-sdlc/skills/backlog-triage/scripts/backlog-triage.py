@@ -25,7 +25,9 @@ Read subcommands:
 Plan subcommands:
     plan VERDICT.json...      Turn agents' verdicts into a numbered action plan (JSON);
                               --config supplies the repo's `needs` vocabulary; without one,
-                              any `needs` value is rejected (use `conditions`)
+                              any `needs` value is rejected (use `conditions`);
+                              --features supplies the fleet's feature rows; without it,
+                              any `features` value is rejected
     show PLAN.json            Print the plan as a numbered list
     review PLAN.json          The plan as grouped Markdown for approval: questions first,
                               then closures, new issues, edges, and each state
@@ -96,9 +98,12 @@ LEAVING = (PARK, MISSION)
 CLOSE_REASON = {"superseded": "duplicate", "done": "completed", "wontfix": "not_planned"}
 NEEDS_PREFIX = "needs:"
 NEEDS_COLOR = "BFD4F2"
+FEATURE_COLOR = "D4C5F9"
 # A need is the label suffix after `needs:`. It may be namespaced (`platform:windows`) or versioned
 # (`harness:codex>=1.2`); GitHub caps label names at 50 characters.
 NEED_RE = re.compile(r"^[a-z0-9][a-z0-9._+:>=-]{0,%d}$" % (49 - len("needs:")))
+
+LABEL_DESCRIPTION_CHARS = 100  # GitHub refuses a longer one
 
 RECORD_MARK = "<!-- backlog-triage:record v1 -->"
 DATA_RE = re.compile(r"<!-- backlog-triage:data (\{.*?\}) -->", re.S)
@@ -276,6 +281,8 @@ def render_record(v: dict, at: str) -> str:
         lines += ["", "**Split before dispatch:** too big for one convoy; the contract step should cut it into child issues."]
     if v.get("needs"):
         lines += ["", "**Needs:** " + ", ".join(f"`{NEEDS_PREFIX}{n}`" for n in v["needs"])]
+    if v.get("features"):
+        lines += ["", "**Features (steer the choice of model):** " + ", ".join(f"`{f}`" for f in v["features"])]
     if v.get("conditions"):
         lines += ["", "**Conditions (for people, not placement):**"] + [f"- {c}" for c in v["conditions"]]
     if v.get("batching"):
@@ -558,8 +565,19 @@ def need_errors(needs, vocab: set[str], prefix: str = "") -> list[str]:
     return errs
 
 
-def validate_verdict(v: dict, needs_vocab: set[str] | None = None) -> list[str]:
-    needs_vocab = needs_vocab or set()
+def feature_errors(features, rows: dict[str, str], prefix: str = "") -> list[str]:
+    """`features` become labels that change the dispatcher's draw, so only the fleet's own rows are allowed."""
+    if features is None:
+        return []
+    if not isinstance(features, list) or not all(isinstance(f, str) for f in features):
+        return [f"{prefix}features must be a list of strings"]
+    if features and not rows:
+        return [f"{prefix}features rejected: no feature rows were given; pass --features, or leave `features` out"]
+    return [f"{prefix}feature {f!r} is not one of the fleet's rows {sorted(rows)}" for f in features if f not in rows]
+
+
+def validate_verdict(v: dict, needs_vocab: set[str] | None = None, feature_rows: dict[str, str] | None = None) -> list[str]:
+    needs_vocab, feature_rows = needs_vocab or set(), feature_rows or {}
     errs = []
     if not REF_RE.match(str(v.get("ref", ""))):
         errs.append("ref must be owner/repo#N")
@@ -582,7 +600,7 @@ def validate_verdict(v: dict, needs_vocab: set[str] | None = None) -> list[str]:
         errs.append("commit must be a hex sha")
     if v.get("type") and v["type"] not in ISSUE_TYPES:
         errs.append(f"type must be one of {ISSUE_TYPES}")
-    errs += need_errors(v.get("needs"), needs_vocab)
+    errs += need_errors(v.get("needs"), needs_vocab) + feature_errors(v.get("features"), feature_rows)
     if not all(isinstance(c, str) and c.strip() for c in v.get("conditions", [])):
         errs.append("conditions must be non-empty strings")
     for r in v.get("sub_issues", []):
@@ -602,21 +620,36 @@ def validate_verdict(v: dict, needs_vocab: set[str] | None = None) -> list[str]:
         if ni.get("state") == "waiting" and not ni.get("waiting_on"):
             errs.append("new issue in waiting requires waiting_on")
         errs += need_errors(ni.get("needs"), needs_vocab, "new issue ")
+        errs += feature_errors(ni.get("features"), feature_rows, "new issue ")
     return errs
 
 
 def plan_from_verdicts(tr: Tracker, verdicts: list[dict], needs_vocab: set[str] | None = None,
-                       batching: dict[str, str] | None = None) -> dict:
+                       batching: dict[str, str] | None = None, feature_rows: dict[str, str] | None = None) -> dict:
     actions, errors, at, kept = [], [], now().isoformat(timespec="seconds"), {}
+    feature_rows, repo_labels = feature_rows or {}, {}
+
+    def missing_labels(repo: str, features: list[str]) -> list[dict]:
+        """One create_label per feature label `repo` lacks, described by its row's sentence."""
+        if features and repo not in repo_labels:
+            repo_labels[repo] = {l["name"].lower() for l in tr.api.pages(f"repos/{repo}/labels")}
+        out = []
+        for f in sorted(set(features)):
+            if f.lower() not in repo_labels[repo]:
+                repo_labels[repo].add(f.lower())
+                out.append({"op": "create_label", "repo": repo, "name": f, "color": FEATURE_COLOR,
+                            "description": feature_rows[f][:LABEL_DESCRIPTION_CHARS], "why": "feature label missing"})
+        return out
+
     for v in verdicts:
-        errs = validate_verdict(v, needs_vocab)
+        errs = validate_verdict(v, needs_vocab, feature_rows)
         if errs:
             errors.append({"ref": v.get("ref"), "errors": errs})
             continue
         ref, state = v["ref"], v["state"]
         repo = split_ref(ref)[0]
         issue = tr.issue(ref)
-        kept[ref] = {k: v.get(k) for k in ("state", "summary", "question", "owner", "confidence", "needs", "conditions", "split",
+        kept[ref] = {k: v.get(k) for k in ("state", "summary", "question", "owner", "confidence", "needs", "features", "conditions", "split",
                                            "superseded_by", "waiting_on", "batching") if v.get(k)}
         kept[ref]["title"] = issue.get("title")
         for ni in v.get("new_issues", []):
@@ -626,12 +659,15 @@ def plan_from_verdicts(tr: Tracker, verdicts: list[dict], needs_vocab: set[str] 
                 a["type"] = ni["type"]
             if ni.get("needs"):
                 a["needs"] = sorted(ni["needs"])
+            if ni.get("features"):
+                a["features"] = sorted(set(ni["features"]))
+                actions += missing_labels(a["repo"], a["features"])
             if ni.get("state"):
                 a["state"] = ni["state"]
                 a["record"] = render_record({"state": ni["state"], "summary": ni.get("summary", ""),
                                              "question": ni.get("question"), "owner": ni.get("owner"),
                                              "waiting_on": ni.get("waiting_on"), "needs": ni.get("needs", []),
-                                             "conditions": ni.get("conditions", []),
+                                             "features": ni.get("features", []), "conditions": ni.get("conditions", []),
                                              "commit": v.get("commit")}, at)
             actions.append(a)
         if state in CLOSING:
@@ -674,6 +710,12 @@ def plan_from_verdicts(tr: Tracker, verdicts: list[dict], needs_vocab: set[str] 
         # Without a declared vocabulary the skill does not own the repo's needs:* labels, so it leaves them alone.
         if needs_vocab and sorted(v.get("needs", [])) != have:
             actions.append({"op": "needs", "ref": ref, "needs": sorted(v.get("needs", [])), "why": "dispatch constraints"})
+        # A verdict without `features` did not judge them, so labels already there stand. An empty list says none fits.
+        features = sorted(set(v.get("features") or []))
+        if v.get("features") is not None and features != sorted(l for l in labels_of(issue) if l in feature_rows):
+            actions += missing_labels(repo, features)
+            actions.append({"op": "features", "ref": ref, "features": features, "rows": sorted(feature_rows),
+                            "why": "steer the choice of model"})
         actions.append({"op": "record", "ref": ref, "body": render_record(v, at), "why": f"record triage:{state}"})
         if v.get("type") and not type_of(issue) and v["type"] in ("Task", "Bug", "Feature"):
             actions.append({"op": "type", "ref": ref, "type": v["type"], "why": "issue has no type"})
@@ -690,6 +732,7 @@ def describe(a: dict) -> str:
             "close": lambda: f"close as {a['reason']}",
             "unlabel": lambda: "remove its triage:* label",
             "needs": lambda: "set needs labels: " + (", ".join(a["needs"]) or "none"),
+            "features": lambda: "set feature labels: " + (", ".join(a["features"]) or "none"),
             "sub_issue": lambda: f"add sub-issue {a['child']}",
             "create_issue": lambda: f"file new issue in {a['repo']}" + (f" as {a['type']}" if a.get("type") else "")
                                     + (f", triage:{a['state']}" if a.get("state") else ""),
@@ -742,9 +785,15 @@ class Writer:
                 self.api.call("DELETE", f"repos/{repo}/issues/{n}/labels/{quote(l, safe='')}")
 
     def op_needs(self, a):
-        repo, n = split_ref(a["ref"])
-        current = {l for l in labels_of(self.tr.issue(a["ref"])) if l.startswith(NEEDS_PREFIX)}
-        want = {NEEDS_PREFIX + x for x in a["needs"]}
+        self.set_labels(a["ref"], {NEEDS_PREFIX + x for x in a["needs"]}, lambda l: l.startswith(NEEDS_PREFIX))
+
+    def op_features(self, a):
+        self.set_labels(a["ref"], set(a["features"]), lambda l: l in a["rows"])
+
+    def set_labels(self, ref, want, owned):
+        """Make `want` the issue's only labels among those `owned` accepts."""
+        repo, n = split_ref(ref)
+        current = {l for l in labels_of(self.tr.issue(ref)) if owned(l)}
         for l in sorted(current - want):
             self.api.call("DELETE", f"repos/{repo}/issues/{n}/labels/{quote(l, safe='')}")
         if want - current:
@@ -759,6 +808,7 @@ class Writer:
         if a.get("type"):
             body["type"] = a["type"]
         labels = ([f"triage:{a['state']}"] if a.get("state") else []) + [NEEDS_PREFIX + n for n in a.get("needs", [])]
+        labels += a.get("features", [])
         if labels:
             body["labels"] = labels
         created = self.api.call("POST", f"repos/{a['repo']}/issues", body) or {}
@@ -791,6 +841,20 @@ def load_config(path: Path | None) -> dict:
             raise SystemExit(f"{path}: label {NEEDS_PREFIX + n!r} does not match needs_label_pattern {pattern!r}")
     cfg["needs_label_re"] = rx
     return cfg
+
+
+def load_features(path: Path | None) -> dict[str, str]:
+    """The fleet's feature rows, name to sentence, from `flotilla table dispatchweights --wide --format json`.
+    A row without an `applies_when` sentence can't be judged, so it is left out and its labels are left alone."""
+    if not path:
+        return {}
+    try:
+        records = json.loads(path.read_text())
+        rows = {n: row["applies_when"] for r in records for n, row in (r["spec"].get("features") or {}).items()
+                if row.get("applies_when")}
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        raise SystemExit(f"{path}: not the output of `flotilla table dispatchweights --wide --format json`: {e!r}")
+    return rows
 
 
 def setup_report(api: Api, repos: list[str], needs: dict[str, str] | None = None, needs_re: re.Pattern | None = None) -> dict:
@@ -857,6 +921,7 @@ def review(plan: dict) -> str:
             out += ["", f"## {state} ({len(rs)})", ""]
             for r, v in rs:
                 extra = ((" · split" if v.get("split") else "") + (f" · needs {', '.join(v['needs'])}" if v.get("needs") else "")
+                         + (f" · features {', '.join(v['features'])}" if v.get("features") else "")
                          + (f" · conditions: {'; '.join(v['conditions'])}" if v.get("conditions") else ""))
                 out.append(f"- **{short(r)}** {v.get('title', '')} ({(v.get('confidence') or '?')[0]}{extra}): "
                            f"{v.get('summary', '')} _[{num(r)}]_")
@@ -896,6 +961,7 @@ def main(argv=None, api: Api | None = None) -> int:
     s.add_argument("--max-size", type=int, default=8); s.add_argument("--min-size", type=int, default=3)
     s.add_argument("--workers", type=int, default=8)
     s = sub.add_parser("plan"); s.add_argument("verdicts", nargs="+", type=Path); s.add_argument("--config", type=Path)
+    s.add_argument("--features", type=Path, help="saved `flotilla table dispatchweights --wide --format json`")
     s = sub.add_parser("show"); s.add_argument("plan", type=Path)
     s = sub.add_parser("review"); s.add_argument("plan", type=Path)
     s = sub.add_parser("apply"); s.add_argument("plan", type=Path)
@@ -958,7 +1024,7 @@ def main(argv=None, api: Api | None = None) -> int:
                 batching[d["group"]] = d["batching"]
             verdicts += d if isinstance(d, list) else d.get("verdicts", [d])
         cfg = load_config(a.config)
-        emit(plan_from_verdicts(tr, verdicts, set(cfg.get("needs", {})), batching))
+        emit(plan_from_verdicts(tr, verdicts, set(cfg.get("needs", {})), batching, load_features(a.features)))
     elif a.cmd == "review":
         print(review(json.loads(a.plan.read_text())), end="")
     elif a.cmd == "show":
