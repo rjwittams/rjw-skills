@@ -9,7 +9,7 @@
       "name": "rjw-sdlc",
       "source": "./plugins/rjw-sdlc",
       "description": "SDLC skills: PR shepherding, issue triage, consistency review, production-shape design guidance, and related workflow automation.",
-      "version": "1.11.0"
+      "version": "1.12.0"
     }
   ]
 }

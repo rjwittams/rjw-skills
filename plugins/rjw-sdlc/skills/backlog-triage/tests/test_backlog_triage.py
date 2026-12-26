@@ -309,6 +309,60 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(api.writes, [("DELETE", "repos/o/r/issues/5/labels/needs%3Aold", None),
                                       ("POST", "repos/o/r/issues/5/labels", {"labels": ["needs:windows"]})])
 
+    ROWS = {"work:tricky": "Easy to get wrong.", "work:plain": "x" * 120}
+
+    def test_features_replace_only_the_fleets_rows_and_create_missing_labels(self):
+        routes = self.routes() | {f"repos/{REPO}/labels": [{"name": "work:plain"}],
+                                  f"repos/{REPO}/issues/5": issue(REPO, 5, labels=["triage:clear", "work:plain", "work:mine"])}
+        api = FakeApi(routes)
+        plan = bt.plan_from_verdicts(bt.Tracker(api), [
+            {"ref": "o/r#5", "state": "clear", "summary": "s", "features": ["work:tricky"]}], feature_rows=self.ROWS)
+        self.assertEqual([a["op"] for a in plan["actions"]], ["create_label", "features", "record"])
+        self.assertIn("`work:tricky`", plan["actions"][2]["body"])
+        self.assertIn("features work:tricky", bt.review(plan))
+        for a in plan["actions"][:2]:
+            bt.Writer(api, bt.Tracker(api)).run(a)
+        self.assertEqual(api.writes, [
+            ("POST", "repos/o/r/labels", {"name": "work:tricky", "color": bt.FEATURE_COLOR, "description": "Easy to get wrong."}),
+            ("DELETE", "repos/o/r/issues/5/labels/work%3Aplain", None),
+            ("POST", "repos/o/r/issues/5/labels", {"labels": ["work:tricky"]})])
+
+    def test_features_left_out_keep_labels_and_an_empty_list_clears_them(self):
+        routes = self.routes() | {f"repos/{REPO}/issues/5": issue(REPO, 5, labels=["triage:clear", "work:plain"])}
+        verdict = {"ref": "o/r#5", "state": "clear", "summary": "s"}
+        for v, want in ((verdict, []), (verdict | {"features": []}, [[]])):
+            plan = bt.plan_from_verdicts(bt.Tracker(FakeApi(routes)), [v], feature_rows=self.ROWS)
+            self.assertEqual([a["features"] for a in plan["actions"] if a["op"] == "features"], want)
+
+    def test_a_missing_feature_label_is_created_once_with_a_description_github_accepts(self):
+        api = CreatingApi(self.routes() | {f"repos/{REPO}/labels": []})
+        plan = bt.plan_from_verdicts(bt.Tracker(api), [
+            {"ref": "o/r#5", "state": "clear", "summary": "s", "features": ["work:plain"],
+             "new_issues": [{"title": "t", "body": "b", "state": "clear", "features": ["work:plain"]}]}], feature_rows=self.ROWS)
+        created = [a for a in plan["actions"] if a["op"] == "create_label"]
+        self.assertEqual([(a["name"], len(a["description"])) for a in created], [("work:plain", 100)])
+        new = next(a for a in plan["actions"] if a["op"] == "create_issue")
+        self.assertLess(created[0]["n"], new["n"])
+        bt.Writer(api, bt.Tracker(api)).run(new)
+        self.assertEqual(api.writes[0][2]["labels"], ["triage:clear", "work:plain"])
+
+    def test_features_outside_the_rows_are_rejected(self):
+        verdict = {"ref": "o/r#5", "state": "clear", "features": ["work:made-up"]}
+        self.assertIn("not one of the fleet's rows", bt.validate_verdict(verdict, feature_rows=self.ROWS)[0])
+        self.assertIn("no feature rows were given", bt.validate_verdict(verdict)[0])
+        self.assertEqual(bt.validate_verdict(verdict | {"features": []}), [])
+
+    def test_feature_rows_come_from_the_table_and_skip_rows_without_a_sentence(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "features.json"
+            p.write_text(json.dumps([{"spec": {"features": {"a": {"applies_when": "A.", "multipliers": {}}, "b": {"m": 2.0}}}}]))
+            self.assertEqual(bt.load_features(p), {"a": "A."})
+            p.write_text("[]")
+            self.assertEqual(bt.load_features(p), {})
+            p.write_text("Error: 404")
+            with self.assertRaisesRegex(SystemExit, "not the output of"):
+                bt.load_features(p)
+
     def test_review_groups_questions_first_with_action_numbers(self):
         plan = self.plan([{"ref": "o/r#9", "state": "needs-answer", "summary": "s", "question": "Which?"},
                           {"ref": "o/r#7", "state": "clear", "summary": "fine"}])
